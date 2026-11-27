@@ -55,6 +55,44 @@ def _track_expression(track: list[dict[str, float]], axis: str) -> str:
     )
 
 
+def _bass_zoom_expression(segment: dict[str, Any], fps: int = 30) -> str:
+    base_zoom = float(segment.get("zoom", 1.0))
+    max_zoom = min(
+        max(float(segment.get("max_zoom", base_zoom)), base_zoom),
+        1.2,
+    )
+    impacts = segment.get("bass_zoom_times", [])
+    if max_zoom <= base_zoom or not impacts:
+        return "1"
+
+    max_pulse = min(max_zoom / base_zoom, 1.2)
+    expression = "1"
+    half_duration_frames = max(1, round(0.12 * fps))
+    for impact_time in impacts:
+        local_time = float(impact_time) - float(segment["start_seconds"])
+        center_frame = max(0, round(local_time * fps))
+        start_frame = max(0, center_frame - half_duration_frames)
+        end_frame = center_frame + half_duration_frames
+        pulse = (
+            f"if(between(on,{start_frame},{end_frame}),"
+            f"1+({_ffmpeg_number(max_pulse)}-1)*"
+            f"(1-abs(on-{center_frame})/{half_duration_frames}),1)"
+        )
+        expression = f"max({expression},{pulse})"
+    return expression
+
+
+def _glitch_enable_expression(beat_times: list[float]) -> str:
+    return "+".join(
+        (
+            "between(t,"
+            f"{_ffmpeg_number(max(0.0, beat_time - 0.035))},"
+            f"{_ffmpeg_number(beat_time + 0.065)})"
+        )
+        for beat_time in beat_times
+    )
+
+
 def _nvenc_status(ffmpeg_path: str) -> tuple[bool, str | None]:
     command = [
         ffmpeg_path,
@@ -126,9 +164,37 @@ def _gameplay_segment_filters(
     ]
 
 
+def _replacement_audio_filter(
+    source_label: str,
+    duration_seconds: float,
+    offset_seconds: float,
+    output_label: str,
+) -> str:
+    if offset_seconds >= 0:
+        aligned_source = (
+            f"{source_label}atrim=start={_ffmpeg_number(offset_seconds)},"
+            "asetpts=PTS-STARTPTS,"
+        )
+    else:
+        delay_ms = round(-offset_seconds * 1000)
+        aligned_source = (
+            f"{source_label}asetpts=PTS-STARTPTS,"
+            f"adelay={delay_ms}|{delay_ms},"
+        )
+    return (
+        f"{aligned_source}aresample=44100,"
+        "aformat=sample_fmts=fltp:sample_rates=44100:"
+        "channel_layouts=stereo,apad,"
+        f"atrim=duration={_ffmpeg_number(duration_seconds)},"
+        f"asetpts=PTS-STARTPTS{output_label}"
+    )
+
+
 def _filter_graph(
     plan: dict[str, Any],
     source_metadata: dict[str, Any],
+    replace_audio: bool = False,
+    audio_offset_seconds: float = 0.0,
 ) -> str:
     segments = plan["segments"]
     layout = plan.get("target", {}).get("layout")
@@ -170,6 +236,15 @@ def _filter_graph(
         center_y = _track_expression(track, "y")
         crop_x = f"min(max(({center_x})*iw-ow/2,0),iw-ow)"
         crop_y = f"min(max(({center_y})*ih-oh/2,0),ih-oh)"
+        bass_zoom_times = segment.get("bass_zoom_times", [])
+        bass_zoom_filter = ""
+        if bass_zoom_times:
+            zoom_expression = _bass_zoom_expression(segment)
+            bass_zoom_filter = (
+                f",zoompan=z='{zoom_expression}':"
+                "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d=1:s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps=30"
+            )
         filters.append(
             f"{source_label}trim=start={segment['start_seconds']}:"
             f"end={segment['end_seconds']},setpts=PTS-STARTPTS,"
@@ -177,17 +252,98 @@ def _filter_graph(
             f"h='min(ih,iw*16/9)/{zoom}':"
             f"x='{crop_x}':y='{crop_y}',"
             f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=lanczos,"
-            f"fps=30,setsar=1,format=yuv420p{video_label}"
+            f"fps=30{bass_zoom_filter},setsar=1,format=yuv420p{video_label}"
         )
         video_labels.append(video_label)
 
+    effects = plan.get("effects", {})
+    glitch_effect = effects.get("glitch", {})
+    glitch_times = glitch_effect.get("times_seconds", [])
+    transition_effect = effects.get("flash_transitions", {})
+    beat_flash_effect = effects.get("beat_flash", {})
+    post_effects = []
+    if effects.get("intro_fade", {}).get("enabled"):
+        post_effects.append("intro_fade")
+    if effects.get("intro_flash", {}).get("enabled"):
+        post_effects.append("intro_flash")
+    if transition_effect.get("enabled") and transition_effect.get("times_seconds"):
+        post_effects.append("flash_transitions")
+    if beat_flash_effect.get("enabled") and beat_flash_effect.get("times_seconds"):
+        post_effects.append("beat_flash")
+    if effects.get("cinematic_color", {}).get("enabled"):
+        post_effects.append("cinematic_color")
+    if effects.get("film_grain", {}).get("enabled"):
+        post_effects.append("film_grain")
+    if glitch_effect.get("enabled") and glitch_times:
+        post_effects.append("glitch")
+
+    video_output = "videoout" if not post_effects else "post0"
     filters.append(
-        f"{''.join(video_labels)}concat=n={len(segments)}:v=1:a=0[videoout]"
+        f"{''.join(video_labels)}concat=n={len(segments)}:v=1:a=0"
+        f"[{video_output}]"
     )
-    filters.append(
-        f"[0:a:0]atrim=start=0:end={plan['duration_seconds']},"
-        "asetpts=PTS-STARTPTS[audioout]"
-    )
+    current_video_label = video_output
+    for index, effect_name in enumerate(post_effects):
+        next_video_label = (
+            "videoout"
+            if index == len(post_effects) - 1
+            else f"post{index + 1}"
+        )
+        source = f"[{current_video_label}]"
+        destination = f"[{next_video_label}]"
+        if effect_name == "intro_fade":
+            filters.append(
+                f"{source}fade=t=in:st=0:d=0.35:color=black{destination}"
+            )
+        elif effect_name == "intro_flash":
+            filters.append(
+                f"{source}drawbox=x=0:y=0:w=iw:h=ih:"
+                "color=white@0.7:t=fill:enable='between(t,0,0.12)'"
+                f"{destination}"
+            )
+        elif effect_name in {"flash_transitions", "beat_flash"}:
+            times = (
+                transition_effect["times_seconds"]
+                if effect_name == "flash_transitions"
+                else beat_flash_effect["times_seconds"]
+            )
+            enable = _glitch_enable_expression(times)
+            opacity = "0.55" if effect_name == "flash_transitions" else "0.35"
+            filters.append(
+                f"{source}drawbox=x=0:y=0:w=iw:h=ih:"
+                f"color=white@{opacity}:t=fill:enable='{enable}'"
+                f"{destination}"
+            )
+        elif effect_name == "cinematic_color":
+            filters.append(
+                f"{source}eq=contrast=1.08:saturation=1.12:brightness=0.01"
+                f"{destination}"
+            )
+        elif effect_name == "film_grain":
+            filters.append(f"{source}noise=alls=4:allf=t+u{destination}")
+        elif effect_name == "glitch":
+            enable = _glitch_enable_expression(glitch_times)
+            filters.append(
+                f"{source}format=rgba,"
+                "rgbashift=rh=4:bh=-4:rv=1:bv=-1:edge=smear:"
+                f"enable='{enable}',format=yuv420p{destination}"
+            )
+        current_video_label = next_video_label
+    audio_source = "[1:a:0]" if replace_audio else "[0:a:0]"
+    if replace_audio:
+        filters.append(
+            _replacement_audio_filter(
+                audio_source,
+                float(plan["duration_seconds"]),
+                audio_offset_seconds,
+                "[audioout]",
+            )
+        )
+    else:
+        filters.append(
+            f"{audio_source}atrim=start=0:end={plan['duration_seconds']},"
+            "asetpts=PTS-STARTPTS[audioout]"
+        )
     return ";".join(filters)
 
 
@@ -198,6 +354,8 @@ def _render_once(
     plan: dict[str, Any],
     source_metadata: dict[str, Any],
     encoder: str,
+    audio_track_path: Path | None,
+    audio_offset_seconds: float,
 ):
     if encoder == "h264_nvenc":
         encoder_options = ["-preset", "p5", "-cq", "19", "-b:v", "0"]
@@ -207,10 +365,6 @@ def _render_once(
     try:
         with tempfile.TemporaryDirectory(prefix="elian-dance-") as directory:
             filter_path = Path(directory) / "filter.txt"
-            filter_path.write_text(
-                _filter_graph(plan, source_metadata),
-                encoding="ascii",
-            )
             command = [
                 ffmpeg_path,
                 "-nostdin",
@@ -219,39 +373,54 @@ def _render_once(
                 "error",
                 "-i",
                 str(video_path),
-                "-/filter_complex",
-                str(filter_path),
-                "-map",
-                "[videoout]",
-                "-map",
-                "[audioout]",
-                "-map_metadata",
-                "-1",
-                "-map_chapters",
-                "-1",
-                "-c:v",
-                encoder,
-                *encoder_options,
-                "-pix_fmt",
-                "yuv420p",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-colorspace",
-                "bt709",
-                "-color_range",
-                "tv",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                "-y",
-                str(output_path),
             ]
+            if audio_track_path is not None:
+                command.extend(["-i", str(audio_track_path)])
+            command.extend(
+                [
+                    "-/filter_complex",
+                    str(filter_path),
+                    "-map",
+                    "[videoout]",
+                    "-map",
+                    "[audioout]",
+                    "-map_metadata",
+                    "-1",
+                    "-map_chapters",
+                    "-1",
+                    "-c:v",
+                    encoder,
+                    *encoder_options,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-colorspace",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    "-y",
+                    str(output_path),
+                ]
+            )
+            filter_path.write_text(
+                _filter_graph(
+                    plan,
+                    source_metadata,
+                    replace_audio=audio_track_path is not None,
+                    audio_offset_seconds=audio_offset_seconds,
+                ),
+                encoding="ascii",
+            )
             result = subprocess.run(
                 command,
                 capture_output=True,
@@ -277,6 +446,8 @@ def render_video(
     ffmpeg_path: str,
     plan: dict[str, Any],
     source_metadata: dict[str, Any],
+    audio_track_path: Path | None = None,
+    audio_offset_seconds: float = 0.0,
 ):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     source_video = source_metadata["video"]
@@ -293,6 +464,8 @@ def render_video(
             plan,
             source_metadata,
             encoder,
+            audio_track_path,
+            audio_offset_seconds,
         )
     except VideoRenderError as exc:
         if encoder != "h264_nvenc":
@@ -308,6 +481,8 @@ def render_video(
             plan,
             source_metadata,
             encoder,
+            audio_track_path,
+            audio_offset_seconds,
         )
 
     warnings = []
@@ -349,6 +524,8 @@ def _highlight_filter_graph(
     segments: list[dict[str, Any]],
     target_width: int,
     target_height: int,
+    replace_audio: bool = False,
+    audio_offset_seconds: float = 0.0,
 ) -> str:
     source_indexes = {
         source["video_id"]: index for index, source in enumerate(sources)
@@ -388,21 +565,22 @@ def _highlight_filter_graph(
             labels = f"[gameplay{source_index}_{source_segments[0][0]}]"
             filters.append(f"{source_label}null{labels}")
 
-        has_audio = source["metadata"].get("audio") is not None
-        if has_audio and len(source_segments) > 1:
-            audio_labels_for_source = "".join(
-                f"[gameaudio{source_index}_{segment_index}]"
-                for segment_index, _ in source_segments
-            )
-            filters.append(
-                f"[{source_index}:a:0]asplit={len(source_segments)}"
-                f"{audio_labels_for_source}"
-            )
-        elif has_audio:
-            filters.append(
-                f"[{source_index}:a:0]anull"
-                f"[gameaudio{source_index}_{source_segments[0][0]}]"
-            )
+        if not replace_audio:
+            has_audio = source["metadata"].get("audio") is not None
+            if has_audio and len(source_segments) > 1:
+                audio_labels_for_source = "".join(
+                    f"[gameaudio{source_index}_{segment_index}]"
+                    for segment_index, _ in source_segments
+                )
+                filters.append(
+                    f"[{source_index}:a:0]asplit={len(source_segments)}"
+                    f"{audio_labels_for_source}"
+                )
+            elif has_audio:
+                filters.append(
+                    f"[{source_index}:a:0]anull"
+                    f"[gameaudio{source_index}_{source_segments[0][0]}]"
+                )
 
     for segment_index, segment in enumerate(segments):
         source_index = source_indexes[segment["video_id"]]
@@ -435,40 +613,62 @@ def _highlight_filter_graph(
         )
         video_labels.append(video_label)
 
-        source = sources[source_index]
-        audio_label = f"[highlightaudio{segment_index}]"
-        segment_duration = max(
-            float(segment["end_seconds"]) - float(segment["start_seconds"]),
-            0.01,
-        )
-        if source["metadata"].get("audio") is None:
-            filters.append(
-                f"anullsrc=r=44100:cl=stereo,atrim=duration="
-                f"{_ffmpeg_number(segment_duration)},"
-                f"asetpts=PTS-STARTPTS{audio_label}"
+        if not replace_audio:
+            source = sources[source_index]
+            audio_label = f"[highlightaudio{segment_index}]"
+            segment_duration = max(
+                float(segment["end_seconds"]) - float(segment["start_seconds"]),
+                0.01,
             )
-        else:
-            audio_source = f"[gameaudio{source_index}_{segment_index}]"
-            fade_out_start = max(segment_duration - 0.04, 0.0)
-            filters.append(
-                f"{audio_source}atrim=start={start}:end={end},"
-                "asetpts=PTS-STARTPTS,aresample=44100,"
-                "aformat=sample_fmts=fltp:sample_rates=44100:"
-                "channel_layouts=stereo,"
-                f"afade=t=in:st=0:d=0.02,"
-                f"afade=t=out:st={_ffmpeg_number(fade_out_start)}:d=0.04"
-                f"{audio_label}"
-            )
-        audio_labels.append(audio_label)
+            if source["metadata"].get("audio") is None:
+                filters.append(
+                    f"anullsrc=r=44100:cl=stereo,atrim=duration="
+                    f"{_ffmpeg_number(segment_duration)},"
+                    f"asetpts=PTS-STARTPTS{audio_label}"
+                )
+            else:
+                audio_source = f"[gameaudio{source_index}_{segment_index}]"
+                fade_out_start = max(segment_duration - 0.04, 0.0)
+                filters.append(
+                    f"{audio_source}atrim=start={start}:end={end},"
+                    "asetpts=PTS-STARTPTS,aresample=44100,"
+                    "aformat=sample_fmts=fltp:sample_rates=44100:"
+                    "channel_layouts=stereo,"
+                    f"afade=t=in:st=0:d=0.02,"
+                    f"afade=t=out:st={_ffmpeg_number(fade_out_start)}:d=0.04"
+                    f"{audio_label}"
+                )
+            audio_labels.append(audio_label)
 
-    joined_labels = "".join(
-        f"{video}{audio}"
-        for video, audio in zip(video_labels, audio_labels)
-    )
-    filters.append(
-        f"{joined_labels}concat=n={len(segments)}:v=1:a=1"
-        "[highlightout][highlightaudioout]"
-    )
+    if replace_audio:
+        duration = sum(
+            max(
+                float(segment["end_seconds"]) - float(segment["start_seconds"]),
+                0.01,
+            )
+            for segment in segments
+        )
+        filters.append(
+            _replacement_audio_filter(
+                f"[{len(sources)}:a:0]",
+                duration,
+                audio_offset_seconds,
+                "[highlightaudioout]",
+            )
+        )
+        filters.append(
+            f"{''.join(video_labels)}concat=n={len(segments)}:v=1:a=0"
+            "[highlightout]"
+        )
+    else:
+        joined_labels = "".join(
+            f"{video}{audio}"
+            for video, audio in zip(video_labels, audio_labels)
+        )
+        filters.append(
+            f"{joined_labels}concat=n={len(segments)}:v=1:a=1"
+            "[highlightout][highlightaudioout]"
+        )
     return ";".join(filters)
 
 
@@ -480,6 +680,8 @@ def _render_highlight_once(
     target_width: int,
     target_height: int,
     encoder: str,
+    audio_track_path: Path | None,
+    audio_offset_seconds: float,
 ):
     if encoder == "h264_nvenc":
         encoder_options = ["-preset", "p4", "-cq", "19", "-b:v", "0"]
@@ -495,6 +697,8 @@ def _render_highlight_once(
                     segments,
                     target_width,
                     target_height,
+                    replace_audio=audio_track_path is not None,
+                    audio_offset_seconds=audio_offset_seconds,
                 ),
                 encoding="ascii",
             )
@@ -507,6 +711,8 @@ def _render_highlight_once(
             ]
             for source in sources:
                 command.extend(["-i", str(source["path"])])
+            if audio_track_path is not None:
+                command.extend(["-i", str(audio_track_path)])
             command.extend(
                 [
                     "-/filter_complex",
@@ -568,6 +774,8 @@ def render_highlight_reel(
     ffmpeg_path: str,
     target_width: int,
     target_height: int,
+    audio_track_path: Path | None = None,
+    audio_offset_seconds: float = 0.0,
 ):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     nvenc_available, nvenc_error = _nvenc_status(ffmpeg_path)
@@ -583,6 +791,8 @@ def render_highlight_reel(
             target_width,
             target_height,
             encoder,
+            audio_track_path,
+            audio_offset_seconds,
         )
     except VideoRenderError as exc:
         if encoder != "h264_nvenc":
@@ -599,6 +809,8 @@ def render_highlight_reel(
             target_width,
             target_height,
             encoder,
+            audio_track_path,
+            audio_offset_seconds,
         )
 
     return {

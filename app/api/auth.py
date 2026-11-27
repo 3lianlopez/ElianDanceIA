@@ -1,9 +1,11 @@
+import ipaddress
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import requests
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request as FastAPIRequest
 from google.auth.exceptions import TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.id_token import verify_oauth2_token
@@ -38,6 +40,10 @@ class GoogleCodeExchangeRequest(BaseModel):
     nonce: str = Field(min_length=32, max_length=128)
 
 
+class LocalLoginRequest(BaseModel):
+    access_code: str = Field(min_length=16, max_length=64)
+
+
 @router.get("/google/config")
 def google_auth_config():
     if not GOOGLE_OAUTH_CLIENT_ID:
@@ -46,6 +52,52 @@ def google_auth_config():
             detail="Falta configurar GOOGLE_OAUTH_CLIENT_ID.",
         )
     return {"client_id": GOOGLE_OAUTH_CLIENT_ID}
+
+
+@router.post("/local")
+def login_with_local_access_code(
+    request: LocalLoginRequest,
+    http_request: FastAPIRequest,
+):
+    expected_code = os.environ.get("ELIANDANCE_LOCAL_ACCESS_CODE")
+    if expected_code is None:
+        raise HTTPException(
+            status_code=404,
+            detail="El acceso local desde el móvil no está habilitado.",
+        )
+
+    client_host = (
+        http_request.client.host if http_request.client is not None else ""
+    )
+    try:
+        client_ip = ipaddress.ip_address(client_host)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="El acceso local solo se permite desde la red privada.",
+        ) from exc
+    if not (client_ip.is_private or client_ip.is_loopback):
+        raise HTTPException(
+            status_code=403,
+            detail="El acceso local solo se permite desde la red privada.",
+        )
+    if not secrets.compare_digest(request.access_code, expected_code):
+        raise HTTPException(
+            status_code=401,
+            detail="El código local no es correcto.",
+        )
+
+    nonce = secrets.token_urlsafe(32)
+    return _create_local_session(
+        {
+            "sub": "eliandance-local-workstation",
+            "email": "local@eliandance.invalid",
+            "email_verified": True,
+            "name": "ElianDance local",
+            "nonce": nonce,
+        },
+        nonce,
+    )
 
 
 def _create_local_session(claims: dict, expected_nonce: str):

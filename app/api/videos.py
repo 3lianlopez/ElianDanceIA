@@ -11,6 +11,16 @@ from uuid import uuid4
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
+from app.audio_alignment import (
+    AudioAlignmentError,
+    estimate_audio_alignment,
+    find_audio_alignment_candidates,
+)
+from app.audio_separation import (
+    AudioSeparationError,
+    AudioSeparationUnavailable,
+    separate_music_from_video,
+)
 from app.analyzers.dance_analyzer import DanceAnalysisError, analyze_dance
 from app.analyzers.gameplay_highlight_analyzer import (
     GameplayAnalysisError,
@@ -26,6 +36,7 @@ from app.editor.rendering import (
 )
 from app.profile_store import get_active_profile
 from app.security import AuthenticatedUser, require_user
+from app.social_caption import build_social_caption
 
 router = APIRouter(tags=["videos"])
 
@@ -33,13 +44,88 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 ENGINE_ROOT = Path(__file__).resolve().parents[2]
 ORIGINAL_VIDEOS_DIR = PROJECT_ROOT / "storage" / "original_videos"
 PROCESSED_VIDEOS_DIR = PROJECT_ROOT / "storage" / "processed_videos"
+AUDIO_TRACKS_DIR = PROJECT_ROOT / "storage" / "audio_tracks"
 POSE_MODEL_PATH = ENGINE_ROOT / "models" / "pose_landmarker_lite.task"
 ALLOWED_EXTENSIONS = {".mov", ".mp4", ".m4v"}
+ALLOWED_AUDIO_EXTENSIONS = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".wav"}
+MAX_AUDIO_TRACK_BYTES = 512 * 1024 * 1024
 VIDEO_ID_PATTERN = re.compile(r"[a-f0-9]{32}\Z")
+AUDIO_TRACK_ID_PATTERN = re.compile(r"[a-f0-9]{32}\Z")
 
 
 class VideoWorkflowRequest(BaseModel):
     workflow_id: Literal["tiktok_dance", "tiktok_arc_raiders"] = "tiktok_dance"
+    output_name: str | None = Field(default=None, min_length=1, max_length=100)
+    editing_tags: list[
+        Literal[
+            "motion_tracking",
+            "glitch",
+            "bass_zoom",
+            "intro_flash",
+            "intro_fade",
+            "flash_transitions",
+            "beat_flash",
+            "cinematic_color",
+            "film_grain",
+        ]
+    ] | None = Field(default=None, max_length=9)
+    audio_track_id: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{32}$",
+    )
+    audio_alignment_offset_seconds: float | None = Field(
+        default=None,
+        ge=-86400,
+        le=86400,
+    )
+
+
+class AudioAlignmentCandidatesRequest(BaseModel):
+    audio_track_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+def _render_output_path(output_name: str | None, video_id: str) -> Path:
+    if output_name is None:
+        return PROCESSED_VIDEOS_DIR / f"{video_id}_{uuid4().hex[:8]}.mp4"
+
+    name = unicodedata.normalize("NFKC", output_name).strip()
+    if name.lower().endswith(".mp4"):
+        name = name[:-4].rstrip()
+    if (
+        not name
+        or name in {".", ".."}
+        or name.endswith((".", " "))
+        or any(
+            character in '<>:"/\\|?*' or ord(character) < 32
+            for character in name
+        )
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="El nombre debe ser válido y no contener caracteres de ruta.",
+        )
+
+    reserved_name = name.split(".", 1)[0].rstrip(" .").upper()
+    if reserved_name in {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }:
+        raise HTTPException(
+            status_code=422,
+            detail="Ese nombre está reservado por Windows.",
+        )
+
+    output_path = PROCESSED_VIDEOS_DIR / f"{name}.mp4"
+    if output_path.exists():
+        raise HTTPException(
+            status_code=409,
+            detail="Ya existe un vídeo con ese nombre. Elige otro nombre.",
+        )
+    return output_path
 
 
 class GameplayClipRequest(BaseModel):
@@ -68,6 +154,15 @@ class GameplayHighlightsRenderRequest(BaseModel):
     moments: list[GameplayMomentRequest] = Field(min_length=1, max_length=40)
     platform: Literal["tiktok", "youtube", "instagram"]
     title: str | None = Field(default=None, max_length=100)
+    audio_track_id: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{32}$",
+    )
+    audio_alignment_offset_seconds: float | None = Field(
+        default=None,
+        ge=-86400,
+        le=86400,
+    )
 
 
 GAMEPLAY_OUTPUTS = {
@@ -92,6 +187,112 @@ def _get_video_path(video_id: str) -> Path:
     if video_path is None:
         raise HTTPException(status_code=404, detail="No se encontró el vídeo.")
     return video_path
+
+
+def _get_audio_track_path(audio_track_id: str) -> Path:
+    if not AUDIO_TRACK_ID_PATTERN.fullmatch(audio_track_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Identificador de pista de audio no válido.",
+        )
+
+    audio_path = next(
+        (
+            AUDIO_TRACKS_DIR / f"{audio_track_id}{extension}"
+            for extension in ALLOWED_AUDIO_EXTENSIONS
+            if (AUDIO_TRACKS_DIR / f"{audio_track_id}{extension}").is_file()
+        ),
+        None,
+    )
+    if audio_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No se encontró la pista de audio seleccionada.",
+        )
+    return audio_path
+
+
+def _align_track_for_render(
+    video_path: Path,
+    audio_track_path: Path,
+    ffmpeg_path: str,
+    video_duration_seconds: float,
+    render_segment_start_seconds: float,
+) -> dict[str, float | bool | None]:
+    alignment = estimate_audio_alignment(
+        video_path,
+        audio_track_path,
+        ffmpeg_path,
+        0.0,
+        video_duration_seconds,
+    )
+    if alignment["matched"]:
+        video_offset = float(alignment["offset_seconds"])
+        alignment["video_offset_seconds"] = video_offset
+        alignment["offset_seconds"] = round(
+            video_offset + render_segment_start_seconds,
+            3,
+        )
+    else:
+        alignment["video_offset_seconds"] = None
+        alignment["offset_seconds"] = 0.0
+    return alignment
+
+
+def _manual_audio_alignment_for_render(
+    video_offset_seconds: float,
+    render_segment_start_seconds: float,
+) -> dict[str, float | bool | None]:
+    return {
+        "matched": True,
+        "offset_seconds": round(
+            video_offset_seconds + render_segment_start_seconds,
+            3,
+        ),
+        "confidence": None,
+        "video_offset_seconds": video_offset_seconds,
+        "manually_selected": True,
+    }
+
+
+@router.post("/videos/{video_id}/audio-alignment-candidates")
+def get_audio_alignment_candidates(
+    video_id: str,
+    request: AudioAlignmentCandidatesRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    video_path = _get_video_path(video_id)
+    metadata = read_video_metadata(video_id)
+    if metadata["audio"] is None:
+        raise HTTPException(
+            status_code=422,
+            detail="El vídeo no contiene audio para encontrar coincidencias.",
+        )
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No se encuentra ffmpeg en PATH. Reinicia el servidor de IA.",
+        )
+    audio_track_path = _get_audio_track_path(request.audio_track_id)
+    try:
+        candidates = find_audio_alignment_candidates(
+            video_path,
+            audio_track_path,
+            ffmpeg,
+            0.0,
+            float(metadata["duration_seconds"]),
+        )
+    except AudioAlignmentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "video_id": video_id,
+        "audio_track_id": request.audio_track_id,
+        "candidates": candidates,
+        "automatic_video_offset_seconds": (
+            candidates[0]["video_offset_seconds"] if candidates else None
+        ),
+    }
 
 
 @router.post("/videos", status_code=201)
@@ -139,6 +340,103 @@ async def upload_video(
         "filename": original_filename,
         "size_bytes": size_bytes,
         "status": "uploaded",
+    }
+
+
+@router.post("/audio-tracks", status_code=201)
+async def upload_audio_track(
+    file: UploadFile = File(...),
+    user: AuthenticatedUser = Depends(require_user),
+):
+    original_filename = Path((file.filename or "").replace("\\", "/")).name
+    extension = Path(original_filename).suffix.lower()
+    if not original_filename or extension not in ALLOWED_AUDIO_EXTENSIONS:
+        await file.close()
+        raise HTTPException(
+            status_code=415,
+            detail="Formato de audio no admitido. Usa WAV, MP3, M4A, AAC, FLAC u OGG.",
+        )
+
+    audio_track_id = uuid4().hex
+    destination = AUDIO_TRACKS_DIR / f"{audio_track_id}{extension}"
+    size_bytes = 0
+    created = False
+
+    try:
+        AUDIO_TRACKS_DIR.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb") as output:
+            created = True
+            while chunk := await file.read(1024 * 1024):
+                size_bytes += len(chunk)
+                if size_bytes > MAX_AUDIO_TRACK_BYTES:
+                    destination.unlink(missing_ok=True)
+                    raise HTTPException(
+                        status_code=413,
+                        detail="La pista de audio supera el límite de 512 MB.",
+                    )
+                output.write(chunk)
+    except OSError as exc:
+        if created:
+            destination.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo guardar la pista de audio localmente.",
+        ) from exc
+    finally:
+        await file.close()
+
+    if size_bytes == 0:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="El archivo de audio está vacío.")
+
+    return {
+        "audio_track_id": audio_track_id,
+        "filename": original_filename,
+        "size_bytes": size_bytes,
+        "status": "uploaded",
+    }
+
+
+@router.post("/videos/{video_id}/separate-music", status_code=201)
+def separate_video_music(
+    video_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    video_path = _get_video_path(video_id)
+    metadata = read_video_metadata(video_id)
+    if metadata["audio"] is None:
+        raise HTTPException(
+            status_code=422,
+            detail="El vídeo no contiene una pista de audio para separar.",
+        )
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No se encuentra ffmpeg en PATH. Reinicia el servidor de IA.",
+        )
+
+    audio_track_id = uuid4().hex
+    destination = AUDIO_TRACKS_DIR / f"{audio_track_id}.wav"
+    try:
+        separate_music_from_video(video_path, destination, ffmpeg)
+    except AudioSeparationUnavailable as exc:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AudioSeparationError as exc:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return {
+        "audio_track_id": audio_track_id,
+        "filename": f"{Path(video_path).stem}_music.wav",
+        "size_bytes": destination.stat().st_size,
+        "status": "separated_experimental",
+        "note": (
+            "La separación es aproximada: pueden quedar efectos del juego "
+            "y aparecer artefactos."
+        ),
     }
 
 
@@ -388,6 +686,33 @@ def render_gameplay_highlights(
             status_code=503,
             detail="No se encuentra ffmpeg en PATH. Reinicia el servidor de IA.",
         )
+    audio_track_path = (
+        _get_audio_track_path(request.audio_track_id)
+        if request.audio_track_id is not None
+        else None
+    )
+    audio_alignment = None
+    audio_offset_seconds = 0.0
+    if audio_track_path is not None:
+        first_segment = segments[0]
+        first_source = sources_by_id[first_segment["video_id"]]
+        if request.audio_alignment_offset_seconds is not None:
+            audio_alignment = _manual_audio_alignment_for_render(
+                request.audio_alignment_offset_seconds,
+                float(first_segment["start_seconds"]),
+            )
+        else:
+            try:
+                audio_alignment = _align_track_for_render(
+                    Path(first_source["path"]),
+                    audio_track_path,
+                    ffmpeg,
+                    float(first_source["metadata"]["duration_seconds"]),
+                    float(first_segment["start_seconds"]),
+                )
+            except AudioAlignmentError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        audio_offset_seconds = float(audio_alignment["offset_seconds"])
     try:
         render_result = render_highlight_reel(
             selected_sources,
@@ -396,6 +721,8 @@ def render_gameplay_highlights(
             ffmpeg,
             target_width,
             target_height,
+            audio_track_path=audio_track_path,
+            audio_offset_seconds=audio_offset_seconds,
         )
         first_moment = segments[0]
         create_highlight_thumbnail(
@@ -425,6 +752,13 @@ def render_gameplay_highlights(
         "relative_path": str(relative_directory / output_path.name),
         "thumbnail_path": str(relative_directory / thumbnail_path.name),
         "moment_count": len(segments),
+        "audio_track_id": request.audio_track_id,
+        "audio_alignment": audio_alignment,
+        "social_caption": build_social_caption(
+            "tiktok_arc_raiders",
+            request.platform,
+            title,
+        ),
         "duration_seconds": round(
             sum(
                 segment["end_seconds"] - segment["start_seconds"]
@@ -644,6 +978,14 @@ def _build_video_edit_plan(
         if is_gameplay
         else get_active_profile(user.google_sub)
     )
+    profile_settings = dict(profile.get("settings", {}))
+    editing_tags = (
+        set(workflow.editing_tags)
+        if workflow.editing_tags is not None
+        else None
+    )
+    if editing_tags is not None:
+        profile_settings["face_tracking"] = "motion_tracking" in editing_tags
     if metadata["audio"] is None:
         raise HTTPException(
             status_code=422,
@@ -667,6 +1009,9 @@ def _build_video_edit_plan(
             video_path,
             ffmpeg,
             PROJECT_ROOT / "storage" / "temporary",
+            include_bass_energy=(
+                not is_gameplay and "bass_zoom" in (editing_tags or set())
+            ),
         )
         if is_gameplay:
             plan = build_gameplay_edit_plan(music_analysis, metadata)
@@ -681,7 +1026,8 @@ def _build_video_edit_plan(
                 pose_analysis,
                 music_analysis,
                 metadata,
-                profile["settings"],
+                profile_settings,
+                editing_tags=editing_tags,
             )
     except (DanceAnalysisError, MusicAnalysisError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -730,7 +1076,40 @@ def render_video_draft(
             detail="No se encuentra ffmpeg en PATH. Reinicia el servidor de IA.",
         )
 
-    output_path = PROCESSED_VIDEOS_DIR / f"{video_id}_{uuid4().hex[:8]}.mp4"
+    output_path = _render_output_path(workflow.output_name, video_id)
+    audio_track_path = (
+        _get_audio_track_path(workflow.audio_track_id)
+        if workflow.audio_track_id is not None
+        else None
+    )
+    audio_alignment = None
+    audio_offset_seconds = 0.0
+    if audio_track_path is not None:
+        first_segment = plan["segments"][0]
+        if workflow.audio_alignment_offset_seconds is not None:
+            audio_alignment = _manual_audio_alignment_for_render(
+                workflow.audio_alignment_offset_seconds,
+                float(first_segment["start_seconds"]),
+            )
+        elif metadata["audio"] is not None:
+            try:
+                audio_alignment = _align_track_for_render(
+                    video_path,
+                    audio_track_path,
+                    ffmpeg,
+                    float(metadata["duration_seconds"]),
+                    float(first_segment["start_seconds"]),
+                )
+            except AudioAlignmentError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            audio_alignment = {
+                "matched": False,
+                "offset_seconds": 0.0,
+                "confidence": 0.0,
+                "video_offset_seconds": None,
+            }
+        audio_offset_seconds = float(audio_alignment["offset_seconds"])
     try:
         render_result = render_video(
             video_path,
@@ -738,6 +1117,8 @@ def render_video_draft(
             ffmpeg,
             plan,
             metadata,
+            audio_track_path=audio_track_path,
+            audio_offset_seconds=audio_offset_seconds,
         )
     except VideoRenderError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -750,5 +1131,11 @@ def render_video_draft(
         "target": plan["target"],
         "cut_count": len(plan["cut_points"]),
         "face_tracking": plan["face_tracking"],
+        "audio_track_id": workflow.audio_track_id,
+        "audio_alignment": audio_alignment,
+        "social_caption": build_social_caption(
+            workflow.workflow_id,
+            "tiktok",
+        ),
         **render_result,
     }

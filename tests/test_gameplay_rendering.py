@@ -62,6 +62,127 @@ class GameplayRenderingTests(unittest.TestCase):
         )
         self.assertNotIn("crop=w='min(iw,ih*9/16)", graph)
 
+    def test_dance_filter_graph_applies_bass_zoom_and_beat_glitch(self):
+        plan = {
+            "duration_seconds": 2,
+            "target": {"layout": "portrait_face_tracking"},
+            "segments": [
+                {
+                    "start_seconds": 0,
+                    "end_seconds": 2,
+                    "face_track": [],
+                    "zoom": 1.0,
+                    "max_zoom": 1.2,
+                    "bass_zoom_times": [1.0],
+                }
+            ],
+            "effects": {
+                "glitch": {
+                    "enabled": True,
+                    "times_seconds": [0.5],
+                },
+                "bass_zoom": {"enabled": True, "times_seconds": [1.0]},
+            },
+        }
+
+        graph = _filter_graph(plan, self.source_metadata)
+
+        self.assertIn("zoompan=z=", graph)
+        self.assertIn("between(on,26,34)", graph)
+        self.assertIn("rgbashift=rh=4:bh=-4", graph)
+        self.assertIn("between(t,0.465,0.565)", graph)
+
+    def test_dance_filter_graph_applies_intro_transitions_and_visual_styles(self):
+        plan = {
+            "duration_seconds": 2,
+            "target": {"layout": "portrait_face_tracking"},
+            "segments": [
+                {
+                    "start_seconds": 0,
+                    "end_seconds": 2,
+                    "face_track": [],
+                    "zoom": 1.0,
+                    "max_zoom": 1.0,
+                }
+            ],
+            "effects": {
+                "intro_fade": {"enabled": True},
+                "intro_flash": {"enabled": True},
+                "flash_transitions": {
+                    "enabled": True,
+                    "times_seconds": [1.0],
+                },
+                "beat_flash": {
+                    "enabled": True,
+                    "times_seconds": [0.5],
+                },
+                "cinematic_color": {"enabled": True},
+                "film_grain": {"enabled": True},
+                "glitch": {
+                    "enabled": True,
+                    "times_seconds": [1.0],
+                },
+            },
+        }
+
+        graph = _filter_graph(plan, self.source_metadata)
+
+        self.assertIn("fade=t=in:st=0:d=0.35:color=black", graph)
+        self.assertIn("color=white@0.7:t=fill", graph)
+        self.assertIn("color=white@0.55:t=fill", graph)
+        self.assertIn("color=white@0.35:t=fill", graph)
+        self.assertIn("eq=contrast=1.08:saturation=1.12", graph)
+        self.assertIn("noise=alls=4:allf=t+u", graph)
+        self.assertIn("rgbashift=rh=4:bh=-4", graph)
+        self.assertTrue(graph.endswith("[audioout]"))
+
+    def test_dance_render_graph_uses_replacement_audio_input(self):
+        plan = {
+            "duration_seconds": 4,
+            "target": {"layout": "portrait_face_tracking"},
+            "segments": [
+                {
+                    "start_seconds": 0,
+                    "end_seconds": 4,
+                    "face_track": [],
+                    "zoom": 1.0,
+                    "max_zoom": 1.0,
+                }
+            ],
+            "effects": {},
+        }
+
+        graph = _filter_graph(
+            plan,
+            self.source_metadata,
+            replace_audio=True,
+            audio_offset_seconds=1.25,
+        )
+
+        self.assertIn(
+            "[1:a:0]atrim=start=1.25,asetpts=PTS-STARTPTS,aresample=44100",
+            graph,
+        )
+        self.assertIn("apad,atrim=duration=4", graph)
+        self.assertNotIn("[0:a:0]", graph)
+
+    def test_replacement_audio_can_be_delayed_when_it_starts_after_the_video(self):
+        graph = _filter_graph(
+            {
+                "duration_seconds": 4,
+                "segments": [{"start_seconds": 0, "end_seconds": 4}],
+                "effects": {},
+            },
+            self.source_metadata,
+            replace_audio=True,
+            audio_offset_seconds=-0.75,
+        )
+
+        self.assertIn(
+            "[1:a:0]asetpts=PTS-STARTPTS,adelay=750|750,aresample=44100",
+            graph,
+        )
+
     def test_multi_source_highlight_graph_concatenates_selected_segments(self):
         sources = [
             {
@@ -100,6 +221,45 @@ class GameplayRenderingTests(unittest.TestCase):
         self.assertIn("concat=n=2:v=1:a=1", graph)
         self.assertIn("[0:a:0]anull[gameaudio0_0]", graph)
         self.assertIn("[1:a:0]anull[gameaudio1_1]", graph)
+
+    def test_highlight_graph_can_replace_all_source_audio_with_music(self):
+        sources = [
+            {
+                "video_id": "first",
+                "metadata": {
+                    "video": {"color_transfer": "bt709"},
+                    "audio": {"codec": "aac"},
+                },
+            },
+            {
+                "video_id": "second",
+                "metadata": {
+                    "video": {"color_transfer": "bt709"},
+                    "audio": {"codec": "aac"},
+                },
+            },
+        ]
+        segments = [
+            {"video_id": "first", "start_seconds": 1.0, "end_seconds": 4.0},
+            {"video_id": "second", "start_seconds": 2.0, "end_seconds": 6.0},
+        ]
+
+        graph = _highlight_filter_graph(
+            sources,
+            segments,
+            1080,
+            1920,
+            replace_audio=True,
+            audio_offset_seconds=1.5,
+        )
+
+        self.assertIn(
+            "[2:a:0]atrim=start=1.5,asetpts=PTS-STARTPTS,aresample=44100",
+            graph,
+        )
+        self.assertIn("concat=n=2:v=1:a=0", graph)
+        self.assertNotIn("[0:a:0]", graph)
+        self.assertNotIn("[1:a:0]", graph)
 
     def test_highlight_thumbnail_saves_stylized_cover_at_target_dimensions(self):
         frame = np.full((360, 640, 3), (55, 45, 35), dtype=np.uint8)

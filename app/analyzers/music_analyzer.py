@@ -4,12 +4,31 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+from scipy.signal import butter, sosfilt
 
 SAMPLE_RATE = 22050
 
 
 class MusicAnalysisError(RuntimeError):
     pass
+
+
+def _bass_energy(samples: np.ndarray, sample_rate: int):
+    sos = butter(4, 180, btype="lowpass", fs=sample_rate, output="sos")
+    bass_samples = sosfilt(sos, samples)
+    hop_length = max(sample_rate // 10, 1)
+    rms_values = librosa.feature.rms(
+        y=bass_samples,
+        frame_length=4096,
+        hop_length=hop_length,
+    )[0]
+    return [
+        {
+            "time_seconds": round(index * hop_length / sample_rate, 3),
+            "rms": float(value),
+        }
+        for index, value in enumerate(rms_values)
+    ]
 
 
 def detect_possible_laughter(samples: np.ndarray, sample_rate: int):
@@ -94,6 +113,7 @@ def analyze_music(
     ffmpeg_path: str,
     temporary_root: Path,
     timeout_seconds: int | None = 300,
+    include_bass_energy: bool = False,
 ):
     temporary_root.mkdir(parents=True, exist_ok=True)
 
@@ -190,7 +210,7 @@ def analyze_music(
         for index, value in enumerate(rms_values)
     ]
 
-    return {
+    analysis = {
         "duration_seconds": samples.size / sample_rate,
         "sample_rate": sample_rate,
         "tempo_bpm": tempo_bpm,
@@ -199,3 +219,6 @@ def analyze_music(
         "energy_per_second": energy,
         "possible_laughter": detect_possible_laughter(samples, sample_rate),
     }
+    if include_bass_energy:
+        analysis["bass_energy_samples"] = _bass_energy(samples, sample_rate)
+    return analysis

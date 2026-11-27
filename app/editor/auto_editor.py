@@ -1,6 +1,7 @@
 import math
 from typing import Any
 
+import numpy as np
 
 MIN_CUT_INTERVAL = 1.2
 MAX_CUT_INTERVAL = 3.0
@@ -21,6 +22,59 @@ def _percentile_95(values: list[float]) -> float | None:
         return None
     ordered = sorted(values)
     return ordered[round((len(ordered) - 1) * 0.95)]
+
+
+def _bass_impact_times(samples: list[dict[str, Any]]) -> list[float]:
+    if len(samples) < 3:
+        return []
+    values = [float(sample["rms"]) for sample in samples]
+    if max(values, default=0.0) <= 0:
+        return []
+
+    threshold = float(np.quantile(values, 0.85))
+    peaks = [
+        (float(sample["time_seconds"]), values[index])
+        for index, sample in enumerate(samples[1:-1], start=1)
+        if values[index] >= threshold
+        and values[index] >= values[index - 1]
+        and values[index] > values[index + 1]
+    ]
+    selected = []
+    for time_seconds, strength in sorted(peaks, key=lambda peak: peak[1], reverse=True):
+        if all(abs(time_seconds - previous_time) >= 0.3 for previous_time, _ in selected):
+            selected.append((time_seconds, strength))
+    return sorted(time_seconds for time_seconds, _ in selected)
+
+
+def _render_timeline_event_times(
+    segments: list[dict[str, Any]],
+    event_times: list[float],
+) -> list[float]:
+    rendered_times = []
+    timeline_start = 0.0
+    for segment in segments:
+        source_start = float(segment["start_seconds"])
+        source_end = float(segment["end_seconds"])
+        rendered_times.extend(
+            round(timeline_start + event_time - source_start, 3)
+            for event_time in event_times
+            if source_start <= event_time < source_end
+        )
+        timeline_start += source_end - source_start
+    return sorted(rendered_times)
+
+
+def _render_timeline_transition_times(
+    segments: list[dict[str, Any]],
+) -> list[float]:
+    transition_times = []
+    timeline_time = 0.0
+    for segment in segments[:-1]:
+        timeline_time += (
+            float(segment["end_seconds"]) - float(segment["start_seconds"])
+        )
+        transition_times.append(round(timeline_time, 3))
+    return transition_times
 
 
 def _nearest_value(samples: list[dict[str, Any]], time_seconds: float, key: str):
@@ -224,6 +278,7 @@ def build_edit_plan(
     music_analysis: dict[str, Any],
     source_metadata: dict[str, Any],
     profile_settings: dict[str, Any] | None = None,
+    editing_tags: set[str] | None = None,
 ) -> dict[str, Any]:
     duration = float(music_analysis["duration_seconds"])
     if duration <= 0:
@@ -350,6 +405,20 @@ def build_edit_plan(
     target_aspect = TARGET_WIDTH / TARGET_HEIGHT
     base_crop_width = min(1.0, target_aspect / source_aspect)
     base_crop_height = min(1.0, source_aspect / target_aspect)
+    editing_tags = set(editing_tags or ())
+    bass_zoom_enabled = "bass_zoom" in editing_tags
+    glitch_enabled = "glitch" in editing_tags
+    intro_flash_enabled = "intro_flash" in editing_tags
+    intro_fade_enabled = "intro_fade" in editing_tags
+    flash_transitions_enabled = "flash_transitions" in editing_tags
+    beat_flash_enabled = "beat_flash" in editing_tags
+    cinematic_color_enabled = "cinematic_color" in editing_tags
+    film_grain_enabled = "film_grain" in editing_tags
+    bass_impact_times = (
+        _bass_impact_times(music_analysis.get("bass_energy_samples", []))
+        if bass_zoom_enabled
+        else []
+    )
 
     boundaries = [0.0] + [cut["time_seconds"] for cut in selected] + [duration]
     segments = []
@@ -377,7 +446,11 @@ def build_edit_plan(
             if frame["bounding_box"]["width"] > 0
             and frame["bounding_box"]["height"] > 0
         ]
-        zoom = min(desired_zoom, max(1.0, min(safe_zooms, default=desired_zoom)))
+        safe_zoom_limit = max(
+            1.0,
+            min(safe_zooms, default=1.2),
+        )
+        zoom = min(desired_zoom, safe_zoom_limit)
         crop_width = base_crop_width / zoom
         crop_height = base_crop_height / zoom
         face_track = _face_track(
@@ -402,13 +475,50 @@ def build_edit_plan(
                 "focus_center": {"x": midpoint_track["x"], "y": midpoint_track["y"]},
                 "face_track": face_track,
                 "zoom": round(zoom, 3),
+                "max_zoom": round(min(1.2, max(zoom, safe_zoom_limit)), 3),
+                "bass_zoom_times": [
+                    time_seconds
+                    for time_seconds in bass_impact_times
+                    if start <= time_seconds < end
+                ],
                 "speed": 1.0,
             }
         )
 
+    rendered_beat_times = _render_timeline_event_times(
+        segments,
+        [float(time_seconds) for time_seconds in beat_times],
+    )
+    transition_times = _render_timeline_transition_times(segments)
+    glitch_times = rendered_beat_times[::2] if glitch_enabled else []
+    beat_flash_times = rendered_beat_times[::4] if beat_flash_enabled else []
+
     return {
         "style_profile": "ELIAN_DANCE_STYLE_01",
         "profile_status": "provisional",
+        "editing_tags": sorted(editing_tags),
+        "effects": {
+            "glitch": {
+                "enabled": glitch_enabled,
+                "times_seconds": glitch_times,
+            },
+            "bass_zoom": {
+                "enabled": bass_zoom_enabled,
+                "times_seconds": bass_impact_times,
+            },
+            "intro_flash": {"enabled": intro_flash_enabled},
+            "intro_fade": {"enabled": intro_fade_enabled},
+            "flash_transitions": {
+                "enabled": flash_transitions_enabled,
+                "times_seconds": transition_times if flash_transitions_enabled else [],
+            },
+            "beat_flash": {
+                "enabled": beat_flash_enabled,
+                "times_seconds": beat_flash_times,
+            },
+            "cinematic_color": {"enabled": cinematic_color_enabled},
+            "film_grain": {"enabled": film_grain_enabled},
+        },
         "target": {
             "width": TARGET_WIDTH,
             "height": TARGET_HEIGHT,

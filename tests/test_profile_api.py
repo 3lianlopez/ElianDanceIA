@@ -3,13 +3,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from app import profile_store
 from app.api.auth import (
     GoogleCodeExchangeRequest,
     GoogleLoginRequest,
     exchange_google_code,
+    LocalLoginRequest,
+    login_with_local_access_code,
     login_with_google,
 )
 from app.api.profiles import ProfileRequest, ProfileSettings, create_profile, read_profiles
@@ -68,6 +70,55 @@ class ProfileApiTests(unittest.TestCase):
                 )
 
         self.assertEqual(error.exception.status_code, 401)
+
+    def test_local_access_code_creates_a_session_only_from_private_network(self):
+        http_request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/auth/local",
+                "headers": [],
+                "client": ("192.168.1.23", 52314),
+                "server": ("192.168.1.4", 8000),
+                "scheme": "http",
+                "query_string": b"",
+            }
+        )
+        with patch.dict(
+            "os.environ",
+            {"ELIANDANCE_LOCAL_ACCESS_CODE": "local-access-code-123456"},
+        ):
+            login = login_with_local_access_code(
+                LocalLoginRequest(access_code="local-access-code-123456"),
+                http_request,
+            )
+
+        user = require_user(f"Bearer {login['access_token']}")
+        self.assertEqual(user.google_sub, "eliandance-local-workstation")
+        self.assertEqual(user.email, "local@eliandance.invalid")
+
+        public_request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/auth/local",
+                "headers": [],
+                "client": ("8.8.8.8", 52314),
+                "server": ("192.168.1.4", 8000),
+                "scheme": "http",
+                "query_string": b"",
+            }
+        )
+        with patch.dict(
+            "os.environ",
+            {"ELIANDANCE_LOCAL_ACCESS_CODE": "local-access-code-123456"},
+        ):
+            with self.assertRaises(HTTPException) as error:
+                login_with_local_access_code(
+                    LocalLoginRequest(access_code="local-access-code-123456"),
+                    public_request,
+                )
+        self.assertEqual(error.exception.status_code, 403)
 
     def test_google_code_exchange_uses_server_configured_client_secret(self):
         claims = {
