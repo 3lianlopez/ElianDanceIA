@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-multipart
+opencv-python
+mediapipe
+librosa
+numpy
+scipy
+scenedetect[opencv]
+soundfile
+google-auth[requests]
